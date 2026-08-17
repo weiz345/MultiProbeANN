@@ -20,6 +20,7 @@ import numpy as np
 from sklearn.decomposition import PCA
 from ..base import SimilarityBase
 from ..utils import CellListND, bfs_nearest_nonempty
+from ._multiprobe_kernels import multiprobe_query
 
 
 class MultiProbeSimilarity(SimilarityBase):
@@ -102,6 +103,17 @@ class MultiProbeSimilarity(SimilarityBase):
             occupied_nodes=occupied,
         )
 
+        # Freeze grid into CSR arrays + numba-friendly copies for the kernel
+        self.grid.finalize()
+        self._grid_nearest_arr: np.ndarray = np.asarray(
+            self.grid_nearest, dtype=np.int64
+        )
+        self._emb_norms_arr: np.ndarray = (
+            self.embedding_norms
+            if self.embedding_norms is not None
+            else np.empty(0, dtype=np.float32)
+        )
+
     # SimilarityBase interface
     def query_fn(self, idx: int, k: int) -> List[int]:
         return self.query_vector_fn(self.embeddings[idx], k)
@@ -134,75 +146,38 @@ class MultiProbeSimilarity(SimilarityBase):
         self, vec: np.ndarray, k: int, n_probe: int
     ) -> List[int]:
         """
-        Multi-Probe implementation for the Grid backend.
+        Multi-Probe query, executed by a single numba-compiled kernel
+        (see backends/_multiprobe_kernels.py).
 
-        Steps
+        Steps (all inside the kernel)
         -----
-        1. Project query vector via stored PCA weights (no sklearn overhead).
+        1. Project query vector via stored PCA weights.
         2. Identify the primary cell.
         3. Find the n_probe nearest cells (ranked by wall distance).
-        4. Gather candidates from those cells.
+        4. Gather candidates from those cells (CSR arrays).
         5. If all probed cells are empty, fall back to BFS nearest non-empty cell.
         6. Re-rank candidates with the full metric and return top-k indices.
         """
-        # 1. Fast manual PCA projection
-        pt: np.ndarray = (vec - self.pca_mean) @ self.pca_comp
+        vec32: np.ndarray = np.ascontiguousarray(vec, dtype=np.float32)
 
-        # 2. Primary cell
-        primary_cid: Tuple[int, ...] = self.grid._cell_index(pt)
+        result: np.ndarray = multiprobe_query(
+            vec32,
+            self.pca_mean,
+            self.pca_comp,
+            self.grid.mins_arr,
+            self.grid.cell_size_arr,
+            self.grid.splits_arr,
+            self.grid.cell_start,
+            self.grid.point_ids,
+            self._grid_nearest_arr,
+            self.embeddings,
+            self._emb_norms_arr,
+            self.metric == "cosine",
+            k,
+            n_probe,
+        )
 
-        # 3. Top-n_probe nearest cells (includes primary)
-        probed_cells: List[Tuple[int, ...]] = self._get_nearest_cells(pt, primary_cid, n_probe)
-
-        # 4. Gather candidates
-        candidate_lists: List[List[int]] = [
-            self.grid.cells[cid] for cid in probed_cells if cid in self.grid.cells
-        ]
-
-        # 5. Fallback: BFS to nearest non-empty cell
-        if not candidate_lists:
-            u: int = self.grid._lin(primary_cid)
-            nearest_u: int = self.grid_nearest[u]
-            nearest_cid: Tuple[int, ...] = self.grid._unlin(nearest_u)
-            if nearest_cid in self.grid.cells:
-                candidate_lists = [self.grid.cells[nearest_cid]]
-
-        if not candidate_lists:
-            return []
-
-        candidate_indices: np.ndarray = np.concatenate(candidate_lists).astype(np.int32)
-        candidate_vectors: np.ndarray = self.embeddings[candidate_indices]
-
-        # 6. Re-rank with full metric
-        top_k_local: np.ndarray
-        if self.metric == "cosine":
-            d_q: float = float(np.linalg.norm(vec))
-            d_c: np.ndarray = (
-                self.embedding_norms[candidate_indices]
-                if self.embedding_norms is not None
-                else np.linalg.norm(candidate_vectors, axis=1)
-            )
-            # matmul trips spurious FP-flag RuntimeWarnings on macOS arm64; see
-            # _init_multiprobe_backend. Results are correct, so ignore the flags.
-            with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-                scores: np.ndarray = (candidate_vectors @ vec) / (d_q * d_c + 1e-9)
-
-            if len(scores) <= k:
-                top_k_local = np.argsort(scores)[::-1]
-            else:
-                idx = np.argpartition(scores, -k)[-k:]
-                top_k_local = idx[np.argsort(scores[idx])[::-1]]
-
-        else:  # euclidean — smallest distance wins
-            dists: np.ndarray = np.linalg.norm(candidate_vectors - vec, axis=1)
-
-            if len(dists) <= k:
-                top_k_local = np.argsort(dists)
-            else:
-                idx = np.argpartition(dists, k)[:k]
-                top_k_local = idx[np.argsort(dists[idx])]
-
-        results: List[int] = candidate_indices[top_k_local].tolist()
+        results: List[int] = result.tolist()
 
         if k == 1 and results:
             return results[:1]
