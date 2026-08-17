@@ -87,9 +87,7 @@ class MultiProbeSimilarity(SimilarityBase):
             for d in range(dims)
         ]
         self.grid: CellListND = CellListND(dims, bounds, splits)
-
-        for idx, point in enumerate(projected):
-            self.grid.insert(tuple(point), idx)
+        self.grid.bulk_insert(projected)
 
         # BFS
         total: int = 1

@@ -95,6 +95,42 @@ class CellListND:
             self.cells[cell_id] = []
         self.cells[cell_id].append(index_id)
 
+    def bulk_insert(self, coords):
+        """Vectorized insert of all points at once.
+
+        Equivalent to ``insert(coords[i], i)`` for each row i (same cell
+        assignment and same ascending within-cell ordering), but uses numpy
+        grouping instead of a per-point Python loop.
+        """
+        coords = np.asarray(coords, dtype=np.float64)
+        n_points = coords.shape[0]
+        if n_points == 0:
+            return
+
+        mins = np.asarray(self.mins, dtype=np.float64)
+        cell_size = np.asarray(self.cell_size, dtype=np.float64)
+        splits = np.asarray(self.splits, dtype=np.int64)
+
+        # int() truncation + clamp, matching _cell_index
+        idx = ((coords - mins) / cell_size).astype(np.int64)
+        np.clip(idx, 0, splits - 1, out=idx)
+
+        # Linear cell ids (row-major, last dim fastest — matches _lin)
+        weights = np.ones(self.dims, dtype=np.int64)
+        for d in range(self.dims - 2, -1, -1):
+            weights[d] = weights[d + 1] * splits[d + 1]
+        lin = idx @ weights
+
+        # Stable sort keeps point ids ascending within each cell
+        order = np.argsort(lin, kind="stable")
+        lin_sorted = lin[order]
+        unique_lin, group_starts = np.unique(lin_sorted, return_index=True)
+        group_ends = np.append(group_starts[1:], n_points)
+
+        for u, start, end in zip(unique_lin, group_starts, group_ends):
+            cell_id = self._unlin(int(u))
+            self.cells[cell_id] = order[start:end].tolist()
+
     def finalize(self):
         """Freeze the grid into CSR arrays for the numba query kernel.
 
