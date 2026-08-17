@@ -95,6 +95,36 @@ class CellListND:
             self.cells[cell_id] = []
         self.cells[cell_id].append(index_id)
 
+    def finalize(self):
+        """Freeze the grid into CSR arrays for the numba query kernel.
+
+        Builds:
+            cell_start : (total_cells + 1,) int64 — offsets into point_ids;
+                         cell u owns point_ids[cell_start[u]:cell_start[u+1]]
+            point_ids  : (N,) int64 — point indices grouped by linear cell id,
+                         preserving insertion order within each cell
+
+        Also caches mins/cell_size/splits as numpy arrays so the query kernel
+        receives plain ndarrays. Call after all insert() calls.
+        """
+        total = 1
+        for s in self.splits:
+            total *= s
+
+        counts = np.zeros(total + 1, dtype=np.int64)
+        for cell_id, points in self.cells.items():
+            counts[self._lin(cell_id) + 1] = len(points)
+
+        self.cell_start = np.cumsum(counts)
+        self.point_ids = np.empty(int(self.cell_start[-1]), dtype=np.int64)
+        for cell_id, points in self.cells.items():
+            u = self._lin(cell_id)
+            self.point_ids[self.cell_start[u]:self.cell_start[u + 1]] = points
+
+        self.mins_arr = np.asarray(self.mins, dtype=np.float64)
+        self.cell_size_arr = np.asarray(self.cell_size, dtype=np.float64)
+        self.splits_arr = np.asarray(self.splits, dtype=np.int64)
+
     def _lin(self, cell_id):
         result = 0
         multiplier = 1
